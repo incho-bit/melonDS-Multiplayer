@@ -1,0 +1,232 @@
+# Builds melonDS Multiplayer for older Macs, e.g. macOS 12 Monterey:
+#   - Intel (x86_64)          -> macOS 10.15 Catalina or later
+#   - Apple Silicon (arm64)   -> macOS 11 Big Sur or later
+#   - Universal app containing both
+#
+# Same recipe as the official melonDS 1.1 macOS release (vcpkg, static Qt 6.8.3,
+# overlay triplets targeting 10.15 / 11.0), plus the Qt features this fork needs:
+#   network + securetransport -> HTTPS for the online lobby and Room-ID lookup
+#   pcre2                     -> QRegularExpression (lobby dialog, UPnP)
+#   jpeg                      -> chat images are re-encoded as JPEG
+# The Homebrew-based build-macos.yml produces an app that needs Apple Silicon + macOS 26.
+#
+# Put this file at .github/workflows/build-macos-monterey.yml in your fork.
+
+name: macOS Monterey (Intel + Apple Silicon)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/build-macos-monterey.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MELONDS_GIT_BRANCH: ${{ github.ref }}
+  MELONDS_GIT_HASH: ${{ github.sha }}
+  MELONDS_BUILD_PROVIDER: GitHub Actions
+  # safety net in case a CMake 4.x ends up building an old vcpkg port
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+
+    name: Build ${{ matrix.arch }}
+    runs-on: macos-15
+
+    env:
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_cache,readwrite
+
+    steps:
+      - name: Check out overlay repo
+        uses: actions/checkout@v4
+        with:
+          path: overlay
+
+      - name: Select Xcode 16.4
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app || echo "Xcode 16.4 not found, keeping the default Xcode"
+          xcodebuild -version
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install build tools
+        run: |
+          brew install autoconf automake autoconf-archive libtool nasm
+          python -m pip install --upgrade setuptools "cmake>=3.25,<4"
+          cmake --version
+          ninja --version
+
+      - name: Clone melonDS 1.1 base & apply overlay
+        run: |
+          git clone --depth 1 --branch 1.1 https://github.com/melonDS-emu/melonDS.git src_tree
+          cp -R overlay/src/* src_tree/src/
+
+      - name: Keep the in-app updater from installing the macOS 26-only build
+        run: |
+          # The built-in updater downloads melonDS-Multiplayer-macOS.zip from the upstream releases,
+          # which only runs on Apple Silicon + macOS 26. Make it look for the Universal package instead;
+          # as long as that asset doesn't exist, "Update Now" just opens the release page.
+          f=src_tree/src/frontend/qt_sdl/NetplayLobbyDialog.cpp
+          if grep -q '"melonDS-Multiplayer-macOS\.zip"' "$f"; then
+            sed -i '' 's/"melonDS-Multiplayer-macOS\.zip"/"melonDS-Multiplayer-macOS-Universal.zip"/' "$f"
+          else
+            echo "::warning::updater asset name not found, left unchanged"
+          fi
+          grep -n 'melonDS-Multiplayer-macOS' "$f" || true
+
+      - name: Enable the Qt features this fork needs
+        shell: python
+        run: |
+          import json
+          path = "src_tree/vcpkg.json"
+          with open(path) as f:
+              manifest = json.load(f)
+          manifest["features"]["qt6"]["dependencies"].append({
+              "name": "qtbase",
+              "platform": "osx",
+              "default-features": False,
+              "features": ["network", "securetransport", "pcre2", "jpeg"],
+          })
+          with open(path, "w") as f:
+              json.dump(manifest, f, indent=2)
+          print(json.dumps(manifest["features"]["qt6"], indent=2))
+
+      - name: Get vcpkg (pinned to the melonDS 1.1 baseline)
+        run: |
+          BASELINE=$(python -c "import json; print(json.load(open('src_tree/vcpkg.json'))['vcpkg-configuration']['default-registry']['baseline'])")
+          echo "vcpkg baseline: $BASELINE"
+          git clone https://github.com/microsoft/vcpkg.git vcpkg
+          git -C vcpkg checkout "$BASELINE"
+          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          mkdir -p vcpkg_cache
+
+      - name: Restore vcpkg cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg_cache
+          key: vcpkg-monterey-${{ matrix.arch }}-${{ hashFiles('src_tree/vcpkg.json') }}
+          restore-keys: |
+            vcpkg-monterey-${{ matrix.arch }}-${{ hashFiles('src_tree/vcpkg.json') }}-
+            vcpkg-monterey-${{ matrix.arch }}-
+
+      - name: Configure (builds Qt and the other dependencies, this is the long part)
+        run: |
+          cd src_tree
+          cmake --preset release-mac-${{ matrix.arch }} \
+            -DVCPKG_ROOT="$GITHUB_WORKSPACE/vcpkg" \
+            "-DVCPKG_INSTALL_OPTIONS=--clean-buildtrees-after-build;--clean-packages-after-build" \
+            -DMELONDS_EMBED_BUILD_INFO=ON
+
+      - name: Save vcpkg cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg_cache
+          key: vcpkg-monterey-${{ matrix.arch }}-${{ hashFiles('src_tree/vcpkg.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Build melonDS
+        run: |
+          cd src_tree
+          cmake --build --preset release-mac-${{ matrix.arch }}
+
+      - name: Check and package the app
+        run: |
+          cd src_tree/build/release-mac-${{ matrix.arch }}
+          APP=melonDS.app
+          BIN=$APP/Contents/MacOS/melonDS
+          plutil -replace NSLocalNetworkUsageDescription -string "melonDS needs local network access for multiplayer discovery and netplay." $APP/Contents/Info.plist
+          lipo -info $BIN
+          otool -L $BIN
+          if otool -L $BIN | tail -n +2 | grep -vE '^[[:space:]]+(/System/Library/|/usr/lib/)'; then
+            echo "ERROR: the app links a library that is not part of macOS" && exit 1
+          fi
+          MINOS=$(otool -l $BIN | awk '/LC_BUILD_VERSION/{f=1} f && $1=="minos"{print $2; exit}')
+          echo "Minimum macOS version of the app: $MINOS"
+          python -c "import sys; v=[int(x) for x in sys.argv[1].split('.')]; sys.exit(0 if v <= [12, 0] else 1)" "$MINOS" \
+            || { echo "ERROR: this build would not run on macOS 12 Monterey"; exit 1; }
+          codesign --force --deep --sign - $APP
+          codesign --verify --deep --strict $APP
+          mkdir -p "pkg/BIOS and ROM"
+          printf "Put your DS files here:\n- bios7.bin\n- bios9.bin\n- firmware.bin\n- Your .nds ROM\n" > "pkg/BIOS and ROM/PUT_BIOS_AND_ROM_HERE.txt"
+          mv $APP pkg/
+          cd pkg
+          zip -r -y "$GITHUB_WORKSPACE/melonDS-Multiplayer-macOS-${{ matrix.arch }}.zip" "BIOS and ROM" melonDS.app
+
+      - name: Upload app
+        uses: actions/upload-artifact@v7
+        with:
+          name: melonDS-Multiplayer-macOS-${{ matrix.arch }}
+          path: melonDS-Multiplayer-macOS-${{ matrix.arch }}.zip
+          retention-days: 14
+          archive: false
+
+      - name: Upload logs (only when something failed)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs-${{ matrix.arch }}
+          path: |
+            vcpkg/buildtrees/**/*.log
+            src_tree/build/**/vcpkg-manifest-install.log
+            src_tree/build/**/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  universal:
+    name: Universal app (Intel + Apple Silicon)
+    needs: [build]
+    runs-on: macos-15
+
+    steps:
+      - name: Download x86_64 build
+        uses: actions/download-artifact@v8
+        with:
+          name: melonDS-Multiplayer-macOS-x86_64.zip
+          path: x86_64
+          skip-decompress: true
+
+      - name: Download arm64 build
+        uses: actions/download-artifact@v8
+        with:
+          name: melonDS-Multiplayer-macOS-arm64.zip
+          path: arm64
+          skip-decompress: true
+
+      - name: Combine into one universal app
+        run: |
+          unzip -q x86_64/*.zip -d x86_64
+          unzip -q arm64/*.zip -d arm64
+          mkdir pkg
+          cp -a "arm64/BIOS and ROM" pkg/
+          cp -a arm64/melonDS.app pkg/melonDS.app
+          lipo -create x86_64/melonDS.app/Contents/MacOS/melonDS arm64/melonDS.app/Contents/MacOS/melonDS \
+            -output pkg/melonDS.app/Contents/MacOS/melonDS
+          lipo -info pkg/melonDS.app/Contents/MacOS/melonDS
+          codesign --force --deep --sign - pkg/melonDS.app
+          codesign --verify --deep --strict pkg/melonDS.app
+          cd pkg
+          zip -r -y "$GITHUB_WORKSPACE/melonDS-Multiplayer-macOS-Universal.zip" "BIOS and ROM" melonDS.app
+
+      - name: Upload universal app
+        uses: actions/upload-artifact@v7
+        with:
+          name: melonDS-Multiplayer-macOS-Universal
+          path: melonDS-Multiplayer-macOS-Universal.zip
+          retention-days: 30
+          archive: false
