@@ -44,7 +44,9 @@ jobs:
         arch: [x86_64, arm64]
 
     name: Build ${{ matrix.arch }}
-    runs-on: macos-15
+    # Intel runner: GitHub's Apple Silicon runners are often out of capacity (jobs get cancelled).
+    # x86_64 builds natively; arm64 is cross-compiled (melonDS' ConfigureVcpkg.cmake handles it).
+    runs-on: macos-15-intel
 
     env:
       VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg_cache,readwrite
@@ -191,7 +193,7 @@ jobs:
   universal:
     name: Universal app (Intel + Apple Silicon)
     needs: [build]
-    runs-on: macos-15
+    runs-on: macos-15-intel
 
     steps:
       - name: Download x86_64 build
