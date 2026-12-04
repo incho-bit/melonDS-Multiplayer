@@ -151,9 +151,17 @@ static u8 gPlayerArch[kMaxPlayers] = {};
 static bool gJitOverridden = false;
 static int gPeerPingMs[kMaxPlayers] = {-1, -1, -1, -1};
 
+// A build without the JIT (melonDS 1.1 disables it on Intel Macs) always runs the
+// interpreter, even in a jit=1 session, and a JIT player and an interpreter player
+// desync right away. Such a build reports its own value here, so any host (also
+// older versions, which compare these values) switches every player to the interpreter.
+static constexpr u8 kArchNoJIT = 3;
+
 static u8 LocalArch()
 {
-#if defined(__x86_64__) || defined(_M_X64)
+#if !defined(JIT_ENABLED)
+    return kArchNoJIT;
+#elif defined(__x86_64__) || defined(_M_X64)
     return 1;
 #elif defined(__aarch64__) || defined(_M_ARM64)
     return 2;
@@ -164,7 +172,7 @@ static u8 LocalArch()
 
 static const char* ArchName(u8 a)
 {
-    switch (a) { case 1: return "x86_64"; case 2: return "arm64"; default: return "other"; }
+    switch (a) { case 1: return "x86_64"; case 2: return "arm64"; case kArchNoJIT: return "no JIT"; default: return "other"; }
 }
 static std::atomic<int> gLagAlertSlot{-1};
 static int gSimLossPct = 0;
@@ -1434,6 +1442,9 @@ bool Start(const std::string& romPath, std::string& error)
             gUseJIT = (atoi(j) != 0);
             gJitOverridden = true;
         }
+#if !defined(JIT_ENABLED)
+        gUseJIT = false; // this host can only run the interpreter, so every player must
+#endif
         gPlayerArch[0] = LocalArch();
     }
     else
@@ -2328,6 +2339,15 @@ bool Start(const std::string& romPath, std::string& error)
                         ArchName(baseArch), ArchName(gPlayerArch[i]));
                     break;
                 }
+            }
+        }
+        // even with MELONDS_NETSYNC_JIT=1: a player without JIT can't follow a JIT session
+        for (int i = 0; i < gNumPlayers && gUseJIT; i++)
+        {
+            if (gPlayerArch[i] == kArchNoJIT)
+            {
+                gUseJIT = false;
+                Log("player %d has no JIT -> forcing interpreter (jit=0) for every player\n", i + 1);
             }
         }
         if (hostPanel) hostPanel->hide();
